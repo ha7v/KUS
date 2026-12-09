@@ -48,54 +48,40 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          git remote add upstream https://github.com/tiann/KernelSU.git 2>/dev/null || true
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/tiann/KernelSU.git
           git fetch upstream main
 
           UPSTREAM_HEAD=$(git rev-parse upstream/main)
-          COMMIT_WORDS=$(git rev-list --parents -n 1 HEAD | wc -w)
-          PARENT_SHA=$(git rev-parse HEAD~1 2>/dev/null || echo "")
+          UPSTREAM_SHORT=$(git rev-parse --short upstream/main)
           FORCE_BUILD="${{ inputs.force_build }}"
+          NEEDS_BUILD=false
 
-          echo "Upstream HEAD : $UPSTREAM_HEAD"
-          echo "Parent SHA    : $PARENT_SHA (commit words: $COMMIT_WORDS)"
+          echo "Local HEAD    : $(git rev-parse --short HEAD)"
+          echo "Upstream HEAD : $UPSTREAM_HEAD ($UPSTREAM_SHORT)"
 
-          # Clean sync means HEAD is a single non-merge commit directly on top of upstream/main
-          IS_CLEAN_SYNC=false
-          if [ "$COMMIT_WORDS" -eq 2 ] && [ "$PARENT_SHA" = "$UPSTREAM_HEAD" ]; then
-            IS_CLEAN_SYNC=true
-          fi
-
-          if [ "$IS_CLEAN_SYNC" = "true" ] && [ "$FORCE_BUILD" != "true" ]; then
-            echo "Already aligned with upstream/main ($UPSTREAM_HEAD) and force_build is false. Done."
-            exit 0
-          fi
-
-          if [ "$IS_CLEAN_SYNC" != "true" ]; then
-            echo "Applying upstream update via clean reset..."
-            TMP_DIR=$(mktemp -d)
-            cp .github/workflows/sync-upstream.yml "$TMP_DIR/sync-upstream.yml"
-            cp .github/scripts/apply-fork-identity.py "$TMP_DIR/apply-fork-identity.py"
-
-            git reset --hard upstream/main
-
-            mkdir -p .github/workflows .github/scripts
-            cp "$TMP_DIR/sync-upstream.yml" .github/workflows/sync-upstream.yml
-            cp "$TMP_DIR/apply-fork-identity.py" .github/scripts/apply-fork-identity.py
-
-            python3 .github/scripts/apply-fork-identity.py
-
-            git add -A
-            UPSTREAM_SHORT=$(git rev-parse --short upstream/main)
-            # [skip ci] prevents redundant push workflows (Clippy/Website/duplicate Build Manager);
-            # Build Manager is explicitly dispatched once below.
-            git commit -m "manager: Apply fork identity (upstream: $UPSTREAM_SHORT) [skip ci]"
-
-            echo "Pushing cleanly to origin/main (force)..."
-            git push origin main --force
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date with upstream/main ($UPSTREAM_SHORT)."
           else
-            echo "Branch already aligned; skipping git push and triggering forced build only."
+            echo "Merging upstream/main ($UPSTREAM_SHORT) into main..."
+            if ! git merge upstream/main --no-edit -X ours -m "chore: sync upstream ($UPSTREAM_SHORT) [skip ci]"; then
+              echo "ERROR: git merge failed (e.g., structural/rename conflict). Aborting merge." >&2
+              git merge --abort 2>/dev/null || true
+              exit 1
+            fi
+
+            echo "Pushing updated main to origin..."
+            if ! git push origin main; then
+              echo "ERROR: git push failed. Note: updating .github/workflows/* requires PAT_TOKEN with 'workflow' scope." >&2
+              exit 1
+            fi
+            NEEDS_BUILD=true
           fi
 
-          echo "Dispatching Build Manager workflow..."
-          gh workflow run build-manager.yml -R "$GITHUB_REPOSITORY" --ref main
-          echo "Build Manager workflow dispatched successfully."
+          if [ "$NEEDS_BUILD" = "true" ] || [ "$FORCE_BUILD" = "true" ]; then
+            echo "Dispatching Build Manager workflow..."
+            gh workflow run build-manager.yml -R "$GITHUB_REPOSITORY" --ref main
+            echo "Build Manager workflow dispatched successfully."
+          else
+            echo "No upstream updates and force_build is false. Done."
+          fi
